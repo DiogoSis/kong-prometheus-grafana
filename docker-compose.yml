@@ -1,0 +1,124 @@
+x-healthcheck: &default-healthcheck
+  interval: 10s
+  timeout: 10s
+  retries: 10
+  start_period: 10s
+
+volumes:
+  kong-db-data:
+  prometheus_data:
+  grafana_storage:
+
+networks:
+  kong-net:
+    name: kong-net
+
+services:
+  #postgres database for kong
+  kong-database:
+    image: postgres:15
+    container_name: kong-database
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: kong
+      POSTGRES_PASSWORD: kong_password
+      POSTGRES_DB: kong
+    volumes:
+      - kong-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kong -d kong"]
+      <<: *default-healthcheck
+    networks:
+      - kong-net
+
+  #kong migrations - prepara o banco de dados para o kong
+  kong-migrations:
+    image: kong:3.7
+    container_name: kong-migrations
+    depends_on:
+      kong-database:
+        condition: service_healthy
+    command: > 
+      /bin/sh -c "
+        until kong migrations bootstrap; do
+          echo 'Waiting for Kong database to be ready...'
+          sleep 5;
+        done
+        "
+    environment:
+      KONG_DATABASE: postgres
+      KONG_PG_HOST: kong-database
+      KONG_PG_PORT: 5432
+      KONG_PG_USER: kong
+      KONG_PG_PASSWORD: kong_password
+      KONG_PG_DATABASE: kong
+    networks:
+      - kong-net
+    restart: on-failure
+
+  #kong - o gateway de API
+  kong:
+    image: kong:3.7
+    container_name: kong
+    depends_on:
+      kong-migrations:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    environment:
+      KONG_DATABASE: postgres
+      KONG_PG_HOST: kong-database
+      KONG_PG_USER: kong
+      KONG_PG_PASSWORD: kong_password
+      KONG_PG_DATABASE: kong
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_LISTEN: 0.0.0.0:8001
+      KONG_ADMIN_GUI_LISTEN: 0.0.0.0:8002
+      KONG_STATUS_LISTEN: "0.0.0.0:8100"
+    ports:
+      - "8000:8000" #proxy
+      - "8001:8001" #admin API 
+      - "8002:8002" #manager (interface gráfica do admin)
+      - "8100:8100" #health status
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      <<: *default-healthcheck
+    networks:
+      - kong-net
+
+  #prometheus - para monitorar o kong
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    restart: unless-stopped
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,z
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090"]
+      <<: *default-healthcheck
+    networks:
+      - kong-net
+  
+  #grafana - para visualizar os dados do prometheus
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    restart: unless-stopped
+    volumes:
+      - grafana_storage:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    dns:
+      - 8.8.8.8
+    environment:
+      GF_INSTALL_PLUGINS: "" #evita que o grafana tente baixar plugins
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000"]
+      <<: *default-healthcheck
+    networks:
+      - kong-net
